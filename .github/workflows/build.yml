@@ -13,6 +13,7 @@ on:
 jobs:
   package:
     name: Package & publish (${{ matrix.name }})
+    if: github.repository == 'gucheen/qmc-decoder'
     permissions:
       contents: write
     strategy:
@@ -54,12 +55,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          owner: gucheen
+          repo: qmc-decoder
           projectPath: src-tauri
           args: ${{ matrix.args }}
           # Manual runs use the tag typed in the dispatch dialog;
-          # tag pushes use the app version from tauri.conf.json.
-          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || 'v__VERSION__' }}
-          releaseName: QMC Decoder ${{ github.event_name == 'workflow_dispatch' && inputs.tag || 'v__VERSION__' }}
+          # Tag pushes publish under the exact tag that triggered this run.
+          tagName: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseName: QMC Decoder ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          releaseCommitish: ${{ github.sha }}
           releaseBody: See the assets to download and install this version.
           releaseDraft: false
           prerelease: false
