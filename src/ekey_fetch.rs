@@ -382,6 +382,81 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
 // Windows: read credentials from QQ Music's process memory
 // ============================================================
 
+#[cfg(any(target_os = "windows", test))]
+fn parse_windows_uin(data: &[u8]) -> Option<String> {
+    let content = if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
+        let little = data[0] == 0xff;
+        let units: Vec<u16> = data[2..].chunks_exact(2).map(|b| {
+            if little { u16::from_le_bytes([b[0], b[1]]) }
+            else { u16::from_be_bytes([b[0], b[1]]) }
+        }).collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(data).into_owned()
+    };
+    content.lines().find_map(|line| {
+        let (key, value) = line.trim_start_matches('\u{feff}').split_once('=')?;
+        let value = value.trim();
+        (key.trim().eq_ignore_ascii_case("uin") && !value.is_empty()
+            && value.bytes().all(|b| b.is_ascii_digit()) && value.bytes().any(|b| b != b'0'))
+            .then(|| value.to_string())
+    })
+}
+
+#[cfg(test)]
+mod windows_config_tests {
+    use super::parse_windows_uin;
+
+    #[test]
+    fn supports_windows_ini_encodings() {
+        assert_eq!(parse_windows_uin(b"\xef\xbb\xbf uIn = 12345\r\n"), Some("12345".into()));
+        for little in [true, false] {
+            let mut bytes = if little { vec![0xff, 0xfe] } else { vec![0xfe, 0xff] };
+            for unit in "[User]\r\nUin = 12345\r\n".encode_utf16() {
+                bytes.extend(if little { unit.to_le_bytes() } else { unit.to_be_bytes() });
+            }
+            assert_eq!(parse_windows_uin(&bytes), Some("12345".into()));
+        }
+        assert_eq!(parse_windows_uin(b"Uin=000\n"), None);
+        assert_eq!(parse_windows_uin(b"Uin=abc\n"), None);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn extract_authst_from_json(data: &[u8]) -> Option<String> {
+    for stride in [1, 2] {
+        let marker: Vec<u8> = b"\"authst\"".iter().flat_map(|&b| {
+            if stride == 2 { vec![b, 0] } else { vec![b] }
+        }).collect();
+        for (index, window) in data.windows(marker.len()).enumerate() {
+            if window != marker { continue; }
+            let mut pos = index + marker.len();
+            let next = |pos: usize| -> Option<u8> {
+                let b = *data.get(pos)?;
+                if stride == 2 && data.get(pos + 1) != Some(&0) { return None; }
+                Some(b)
+            };
+            while next(pos).is_some_and(|b| b.is_ascii_whitespace()) { pos += stride; }
+            if next(pos) != Some(b':') { continue; }
+            pos += stride;
+            while next(pos).is_some_and(|b| b.is_ascii_whitespace()) { pos += stride; }
+            if next(pos) != Some(b'"') { continue; }
+            pos += stride;
+            let mut token = Vec::new();
+            while let Some(b) = next(pos) {
+                if b == b'"' {
+                    if token.len() >= 10 { return String::from_utf8(token).ok(); }
+                    break;
+                }
+                if !(b.is_ascii_alphanumeric() || b"+/-_=".contains(&b)) || token.len() >= 8192 { break; }
+                token.push(b);
+                pos += stride;
+            }
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "windows")]
 pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
     use std::path::Path;
@@ -412,7 +487,8 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
         base_address: *mut std::ffi::c_void,
         allocation_base: *mut std::ffi::c_void,
         allocation_protect: u32,
-        partition_id: u16, // Windows 10 1803+ — must be present on Win 11
+        #[cfg(target_pointer_width = "64")]
+        partition_id: u16,
         region_size: usize,
         state: u32,
         protect: u32,
@@ -503,22 +579,11 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
             )));
         }
 
-        let content = std::fs::read_to_string(&config_path).map_err(|e| {
+        let content = std::fs::read(&config_path).map_err(|e| {
             EkeyFetchError::ParseError(format!("Failed to read QQ Music config: {}", e))
         })?;
-
-        for line in content.lines() {
-            let t = line.trim();
-            if let Some(val) = t
-                .strip_prefix("Uin=")
-                .or_else(|| t.strip_prefix("uin="))
-                .or_else(|| t.strip_prefix("UIN="))
-            {
-                let uin = val.trim().to_string();
-                if !uin.is_empty() && uin != "0" {
-                    return Ok(uin);
-                }
-            }
+        if let Some(uin) = parse_windows_uin(&content) {
+            return Ok(uin);
         }
         Err(EkeyFetchError::NoCredentials(
             "UIN not found in QQMusicServiceConfig.ini".to_string(),
@@ -557,7 +622,7 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
             }
 
             loop {
-                let exe_path = String::from_utf16_lossy(&entry.sz_exe_file)
+                let exe_path = String::from_utf16_lossy(&entry.sz_exe_file[..entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len())])
                     .trim_end_matches('\0')
                     .to_string();
                 if Path::new(&exe_path)
@@ -590,33 +655,6 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
 
     /// Search for the authst value by finding `"authst":"` JSON key then
     /// extracting the string between the quotes.
-    fn extract_authst_from_json(data: &[u8]) -> Option<String> {
-        let markers: &[&[u8]] = &[b"\"authst\":\"", b"\"authst\": \""];
-        for marker in markers {
-            for (i, win) in data.windows(marker.len()).enumerate() {
-                if win == *marker {
-                    let start = i + marker.len();
-                    let slice = &data[start..];
-                    let mut end = 0;
-                    for (j, &b) in slice.iter().enumerate() {
-                        if b == b'"' && (j == 0 || slice[j - 1] != b'\\') {
-                            end = j;
-                            break;
-                        }
-                    }
-                    if end >= 10 {
-                        if let Ok(s) = std::str::from_utf8(&slice[..end]) {
-                            if s.chars().all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '-' || c == '_' || c == '=') {
-                                return Some(s.to_string());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
     /// Find all base64 strings in the data, returning the best authst candidate.
     /// Prioritises strings ending with `=` / `==` (most authst tokens have padding).
     fn is_b64_char(b: u8) -> bool {
@@ -769,12 +807,13 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
                     }
 
                     let mut offset: usize = 0;
+                    let mut tail = Vec::new();
                     while offset < mbi.region_size {
                         let chunk = std::cmp::min(CHUNK_SIZE, mbi.region_size - offset);
                         let mut buf = vec![0u8; chunk];
                         let mut read: usize = 0;
 
-                        let ok = ReadProcessMemory(
+                        let _ok = ReadProcessMemory(
                             h,
                             (addr as usize + offset) as *const std::ffi::c_void,
                             buf.as_mut_ptr() as *mut std::ffi::c_void,
@@ -782,8 +821,9 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
                             &mut read,
                         );
 
-                        if ok != 0 && read > 0 {
-                            let region = &buf[..read];
+                        if read > 0 {
+                            tail.extend_from_slice(&buf[..read]);
+                            let region = tail.as_slice();
 
                             // Strategy 1: JSON key pattern — fastest and most reliable
                             if let Some(authst) = extract_authst_from_json(region) {
@@ -791,6 +831,9 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
                                 return Ok(authst);
                             }
                         }
+                            let keep = tail.len().saturating_sub(32768);
+                            tail.drain(..keep);
+                            if read < chunk { tail.clear(); }
                         offset += chunk;
                     }
                 }
@@ -853,6 +896,7 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
     // Fall back: process memory scanning
     let pids = find_qqmusic_pids()?;
 
+    let mut scan_errors = Vec::new();
     for pid in &pids {
         // Get process name for error messages
         let label = String::from_utf8_lossy(&{
@@ -874,7 +918,7 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
                 if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
                     loop {
                         if entry.th32_process_id == *pid {
-                            let s = String::from_utf16_lossy(&entry.sz_exe_file)
+                            let s = String::from_utf16_lossy(&entry.sz_exe_file[..entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(entry.sz_exe_file.len())])
                                 .trim_end_matches('\0')
                                 .to_string();
                             let fname = Path::new(&s).file_name()
@@ -894,15 +938,16 @@ pub fn get_qqmusic_credentials() -> Result<QQMusicCredentials, EkeyFetchError> {
             name
         }).to_string();
 
-        if let Ok(authst) = scan_process(*pid, &label) {
-            return Ok(QQMusicCredentials { uin, authst });
+        match scan_process(*pid, &label) {
+            Ok(authst) => return Ok(QQMusicCredentials { uin, authst }),
+            Err(error) => scan_errors.push(error.to_string()),
         }
     }
 
     Err(EkeyFetchError::NoCredentials(
         "Could not find authst in any QQ Music process memory. \
          Make sure QQ Music is running and logged in, \
-         then try again. If the issue persists, try running as administrator.".to_string(),
+         then try again. Details: ".to_string() + &scan_errors.join("; "),
     ))
 }
 
